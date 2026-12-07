@@ -32,4 +32,4 @@ vault_pve_token_secret: "${PROXMOX_API_TOKEN_SECRET}"
 YML
 ansible-vault encrypt --vault-password-file "$PASSFILE" --output "$VAULT" "$TMP"
 echo "Encrypted $VAULT:"; head -1 "$VAULT"
-echo "You can now delete PROXMOX_API_TOKEN_SECRET from .env -- scripts read it from the vault."
+echo "Now DELETE the PROXMOX_API_TOKEN_SECRET line from .env -- scripts and playbooks read it from the vault."
