@@ -85,3 +85,7 @@ scripts/publish-blog.sh "" --publish    # when happy (categories: CATS=proxmox,l
 
 9130 was **not modified**. Once you are happy with 9131, retire 9130 in the UI
 (or keep it; nothing references it automatically).
+
+## License
+
+MIT, see [LICENSE](LICENSE).
