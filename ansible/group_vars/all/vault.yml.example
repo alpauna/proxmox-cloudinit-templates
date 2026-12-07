@@ -1,0 +1,9 @@
+---
+# Template for the encrypted secrets file. Create the real one with:
+#   scripts/03-vault-setup.sh          (reads values from ../.env, encrypts)
+# or by hand:
+#   ansible-vault create group_vars/all/vault.yml
+# Convention: every secret is named vault_*, and main.yml refers to it, so a
+# grep shows where each secret is used without decrypting anything.
+vault_pve_token_id: "root@pam!ansible"
+vault_pve_token_secret: "00000000-0000-0000-0000-000000000000"

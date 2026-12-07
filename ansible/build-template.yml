@@ -1,0 +1,40 @@
+---
+# Build a sealed, cloud-init ready Proxmox template from an official cloud image.
+#   ../scripts/build-template.sh [profile]      (profile defaults to debian13)
+# Plays:  1) Proxmox: preflight, image, build VM   (localhost -> PVE API)
+#         2) Guest:   configure + seal             (SSH, Ansible key)
+#         3) Proxmox: template defaults + convert  (localhost -> PVE API)
+
+- name: "1/3 Proxmox -- prepare and boot the build VM"
+  hosts: localhost
+  gather_facts: false
+  vars_files:
+    - "profiles/{{ profile | default('debian13') }}.yml"
+  tasks:
+    - ansible.builtin.import_tasks: tasks/pve_preflight.yml
+    - ansible.builtin.import_tasks: tasks/pve_image.yml
+    - ansible.builtin.import_tasks: tasks/pve_create_vm.yml
+
+- name: "2/3 Guest -- configure and seal"
+  hosts: buildvm
+  gather_facts: false
+  become: true
+  vars_files:
+    - "profiles/{{ profile | default('debian13') }}.yml"
+  vars:
+    image_checksum: "{{ hostvars['localhost'].image_checksum }}"
+  tasks:
+    - ansible.builtin.wait_for_connection:
+        timeout: 300
+    - ansible.builtin.import_tasks: tasks/guest_configure.yml
+    - ansible.builtin.import_tasks: tasks/guest_seal.yml
+
+- name: "3/3 Proxmox -- finalize as template"
+  hosts: localhost
+  gather_facts: false
+  vars_files:
+    - "profiles/{{ profile | default('debian13') }}.yml"
+  tasks:
+    - ansible.builtin.import_tasks: tasks/pve_finalize.yml
+    - ansible.builtin.debug:
+        msg: "Template {{ template_name }} ({{ template_vmid }}) is ready. Now run scripts/verify-template.sh {{ profile | default('debian13') }}"

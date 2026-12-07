@@ -1,0 +1,7 @@
+# The only static host is the control node. The temporary build VM is added
+# at runtime with add_host (group "buildvm") once Proxmox has booted it.
+all:
+  hosts:
+    localhost:
+      ansible_connection: local
+      ansible_python_interpreter: "{{ ansible_playbook_python }}"

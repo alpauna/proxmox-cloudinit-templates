@@ -1,0 +1,15 @@
+---
+# Debian 12 "bookworm" -- example of porting the profile to another release.
+profile_name: debian12
+os_family_expected: Debian
+image_url: https://cloud.debian.org/images/cloud/bookworm/latest/debian-12-genericcloud-amd64.qcow2
+image_sums_url: https://cloud.debian.org/images/cloud/bookworm/latest/SHA512SUMS
+image_sums_algo: sha512
+image_basename: debian-12-genericcloud-amd64.qcow2
+template_vmid: 9121
+template_name: debian12-cloud-v2
+template_tags: "template;debian12;cloudinit"
+default_user: debian
+guest_packages: [qemu-guest-agent, cloud-init, cloud-guest-utils, sudo, openssh-server,
+  ca-certificates, curl, wget, gnupg, vim, less, htop, tmux, jq, rsync, lsof,
+  bash-completion, bind9-dnsutils, python3, locales, unattended-upgrades, apt-listchanges]

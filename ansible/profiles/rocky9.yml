@@ -1,0 +1,17 @@
+---
+# Rocky Linux 9 -- example RHEL-family profile (same for AlmaLinux 9: swap URLs).
+# Rocky publishes per-file CHECKSUM in BSD format: "SHA256 (file) = hash".
+profile_name: rocky9
+os_family_expected: RedHat
+image_url: https://dl.rockylinux.org/pub/rocky/9/images/x86_64/Rocky-9-GenericCloud-Base.latest.x86_64.qcow2
+image_sums_url: https://dl.rockylinux.org/pub/rocky/9/images/x86_64/Rocky-9-GenericCloud-Base.latest.x86_64.qcow2.CHECKSUM
+image_sums_algo: sha256
+image_basename: Rocky-9-GenericCloud-Base.latest.x86_64.qcow2
+template_vmid: 9300
+template_name: rocky9-cloud
+template_tags: "template;rocky9;cloudinit"
+default_user: rocky
+vm_cpu: x86-64-v2-AES        # RHEL 9 needs x86-64-v2 at minimum
+guest_packages: [qemu-guest-agent, cloud-init, cloud-utils-growpart, sudo, openssh-server,
+  ca-certificates, curl, wget, vim-enhanced, less, tmux, jq, rsync, lsof,
+  bash-completion, bind-utils, python3, glibc-langpack-en, dnf-automatic]

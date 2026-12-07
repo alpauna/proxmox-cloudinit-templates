@@ -1,0 +1,49 @@
+---
+- ansible.builtin.include_tasks: tasks/pve_agent_exec.yml
+  vars: {agent_vmid: "{{ vid }}", agent_cmd: [cloud-init, status, --wait]}
+- ansible.builtin.set_fact: {_ci: "{{ agent_result }}"}
+
+- ansible.builtin.include_tasks: tasks/pve_agent_exec.yml
+  vars: {agent_vmid: "{{ vid }}", agent_cmd: [cat, /etc/machine-id]}
+- ansible.builtin.set_fact: {_mid: "{{ agent_result }}"}
+
+- ansible.builtin.include_tasks: tasks/pve_agent_exec.yml
+  vars: {agent_vmid: "{{ vid }}", agent_cmd: [ssh-keygen, -lf, /etc/ssh/ssh_host_ed25519_key.pub]}
+- ansible.builtin.set_fact: {_hk: "{{ agent_result.split()[1] | default('') }}"}
+
+- ansible.builtin.include_tasks: tasks/pve_agent_exec.yml
+  vars: {agent_vmid: "{{ vid }}", agent_cmd: [sh, -c, "sshd -T | grep -i '^passwordauthentication'"]}
+- ansible.builtin.set_fact: {_pw: "{{ agent_result | lower }}"}
+
+- name: IPv4 reported by the guest agent
+  ansible.builtin.uri:
+    url: "{{ pve_api }}/nodes/{{ pve_node }}/qemu/{{ vid }}/agent/network-get-interfaces"
+    headers: "{{ pve_headers }}"
+    validate_certs: "{{ pve_validate_certs }}"
+  register: _net
+  until: >-
+    (_net.json.data.result | rejectattr('name', 'equalto', 'lo')
+     | map(attribute='ip-addresses') | flatten
+     | selectattr('ip-address-type', 'equalto', 'ipv4') | list | length) > 0
+  retries: 30
+  delay: 3
+
+- ansible.builtin.set_fact:
+    _ip: >-
+      {{ (_net.json.data.result | rejectattr('name', 'equalto', 'lo')
+          | map(attribute='ip-addresses') | flatten
+          | selectattr('ip-address-type', 'equalto', 'ipv4') | first)['ip-address'] }}
+
+- name: SSH in with the Ansible key (keys only)
+  ansible.builtin.command: >-
+    ssh -i {{ ansible_key_private | expanduser }} -o IdentitiesOnly=yes -o BatchMode=yes
+    -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=10
+    {{ default_user }}@{{ _ip }} 'sudo -n true && cat /etc/template-release | head -1'
+  register: _ssh
+  changed_when: false
+  failed_when: false
+
+- ansible.builtin.set_fact:
+    verify: >-
+      {{ verify | default([]) + [{'vmid': vid, 'ip': _ip, 'machine_id': _mid, 'hostkey': _hk,
+         'cloudinit': _ci, 'pwauth': _pw, 'ssh_ok': _ssh.rc == 0, 'ssh_out': _ssh.stdout}] }}

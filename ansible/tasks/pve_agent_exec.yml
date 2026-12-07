@@ -1,0 +1,25 @@
+---
+# Run a command inside a VM through qemu-guest-agent.
+# In: agent_vmid, agent_cmd (list). Out: agent_result (stdout string)
+- name: "agent exec on {{ agent_vmid }}: {{ agent_cmd | join(' ') }}"
+  ansible.builtin.uri:
+    url: "{{ pve_api }}/nodes/{{ pve_node }}/qemu/{{ agent_vmid }}/agent/exec"
+    method: POST
+    headers: "{{ pve_headers }}"
+    validate_certs: "{{ pve_validate_certs }}"
+    body_format: json
+    body: {command: "{{ agent_cmd }}"}
+  register: _exec
+
+- name: Collect output
+  ansible.builtin.uri:
+    url: "{{ pve_api }}/nodes/{{ pve_node }}/qemu/{{ agent_vmid }}/agent/exec-status?pid={{ _exec.json.data.pid }}"
+    headers: "{{ pve_headers }}"
+    validate_certs: "{{ pve_validate_certs }}"
+  register: _es
+  until: _es.json.data.exited | default(0) | int == 1
+  retries: 30
+  delay: 2
+
+- ansible.builtin.set_fact:
+    agent_result: "{{ (_es.json.data['out-data'] | default('')) | trim }}"

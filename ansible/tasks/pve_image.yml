@@ -1,0 +1,83 @@
+---
+# Get the official cloud image onto shared storage, verified against the
+# distro's published checksum. Proxmox downloads it itself (download-url API).
+- name: Fetch the published checksum list
+  ansible.builtin.uri:
+    url: "{{ image_sums_url }}"
+    return_content: true
+  register: _sums
+
+- name: Pick out the checksum for {{ image_basename }}
+  # Handles GNU format "<hash>  file" (Debian, Ubuntu) and BSD format
+  # "SHA256 (file) = <hash>" (Rocky, Alma, Fedora).
+  ansible.builtin.set_fact:
+    image_checksum: >-
+      {%- set b = image_basename | regex_escape -%}
+      {%- for l in _sums.content.splitlines() -%}
+        {%- if l is search('^[0-9a-f]{32,}\\s+\\*?' ~ b ~ '$') -%}{{ l.split()[0] }}
+        {%- elif l is search('\\(' ~ b ~ '\\)\\s*=') -%}{{ l.split('=')[-1] | trim }}
+        {%- endif -%}
+      {%- endfor -%}
+
+- name: Checksum found
+  ansible.builtin.assert:
+    that: image_checksum is match('^[0-9a-f]{32,}$')
+    fail_msg: "No checksum for {{ image_basename }} in {{ image_sums_url }}"
+    quiet: true
+
+- name: Name the stored image after its checksum (new upstream build => new file)
+  ansible.builtin.set_fact:
+    image_file: "{{ profile_name }}-{{ image_checksum[:12] }}.qcow2"
+
+- name: Set the import volume id
+  ansible.builtin.set_fact:
+    image_volid: "{{ image_storage }}:import/{{ image_file }}"
+
+- name: Read {{ image_storage }} storage definition
+  ansible.builtin.uri:
+    url: "{{ pve_api }}/storage/{{ image_storage }}"
+    headers: "{{ pve_headers }}"
+    validate_certs: "{{ pve_validate_certs }}"
+  register: _st
+
+- name: Allow "import" content on {{ image_storage }} (additive, cluster-wide)
+  ansible.builtin.uri:
+    url: "{{ pve_api }}/storage/{{ image_storage }}"
+    method: PUT
+    headers: "{{ pve_headers }}"
+    validate_certs: "{{ pve_validate_certs }}"
+    body_format: json
+    body:
+      content: "{{ _st.json.data.content }},import"
+  when:
+    - ensure_import_content | bool
+    - "'import' not in _st.json.data.content.split(',')"
+
+- name: List images already on {{ image_storage }}
+  ansible.builtin.uri:
+    url: "{{ pve_api }}/nodes/{{ pve_node }}/storage/{{ image_storage }}/content?content=import"
+    headers: "{{ pve_headers }}"
+    validate_certs: "{{ pve_validate_certs }}"
+  register: _imgs
+
+- name: Download + verify the cloud image on the Proxmox node
+  ansible.builtin.uri:
+    url: "{{ pve_api }}/nodes/{{ pve_node }}/storage/{{ image_storage }}/download-url"
+    method: POST
+    headers: "{{ pve_headers }}"
+    validate_certs: "{{ pve_validate_certs }}"
+    body_format: json
+    body:
+      content: import
+      filename: "{{ image_file }}"
+      url: "{{ image_url }}"
+      checksum: "{{ image_checksum }}"
+      checksum-algorithm: "{{ image_sums_algo }}"
+  register: _dl
+  when: image_volid not in (_imgs.json.data | map(attribute='volid') | list)
+
+- name: Wait for the download
+  ansible.builtin.include_tasks: pve_wait_task.yml
+  vars:
+    pve_upid: "{{ _dl.json.data }}"
+  when: _dl is not skipped

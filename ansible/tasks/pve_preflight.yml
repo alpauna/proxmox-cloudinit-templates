@@ -1,0 +1,55 @@
+---
+- name: Check required environment (from ../.env via scripts/lib.sh)
+  ansible.builtin.assert:
+    that:
+      - pve_host | length > 0
+      - pve_token_id | length > 0
+      - pve_token_secret | length > 0
+    fail_msg: "PROXMOX_HOST / PROXMOX_API_TOKEN_ID / PROXMOX_API_TOKEN_SECRET not set. Run via scripts/build-template.sh"
+    quiet: true
+
+- name: Check the Ansible SSH key exists (scripts/01-ssh-keys.sh creates it)
+  ansible.builtin.stat:
+    path: "{{ ansible_key_private | expanduser }}"
+  register: _key
+  failed_when: not _key.stat.exists
+
+- name: Read the public keys that will be baked into the template
+  ansible.builtin.set_fact:
+    template_pubkeys: "{{ template_pubkeys | default([]) + [lookup('file', item | expanduser) | trim] }}"
+  loop: "{{ template_ssh_pubkey_files }}"
+
+- name: Reach the Proxmox API with the token
+  ansible.builtin.uri:
+    url: "{{ pve_api }}/version"
+    headers: "{{ pve_headers }}"
+    validate_certs: "{{ pve_validate_certs }}"
+  register: _ver
+
+- name: List every VM/template in the cluster
+  ansible.builtin.uri:
+    url: "{{ pve_api }}/cluster/resources?type=vm"
+    headers: "{{ pve_headers }}"
+    validate_certs: "{{ pve_validate_certs }}"
+  register: _res
+
+- name: Refuse to overwrite an existing VMID
+  ansible.builtin.assert:
+    that: template_vmid | int not in (_res.json.data | map(attribute='vmid') | list)
+    fail_msg: >-
+      VMID {{ template_vmid }} already exists. Pick another with -e template_vmid=NNNN
+      (nothing is ever deleted automatically).
+    quiet: true
+
+- name: Make sure the temporary build IP is not in use
+  ansible.builtin.command: "ping -c 2 -W 1 {{ build_ip }}"
+  register: _ping
+  changed_when: false
+  failed_when: _ping.rc == 0
+
+- name: Show what will be built
+  ansible.builtin.debug:
+    msg:
+      - "Proxmox {{ _ver.json.data.version }} -> node {{ pve_node }}"
+      - "Building {{ template_name }} (VMID {{ template_vmid }}) from {{ image_url }}"
+      - "Build VM IP {{ build_ip }}/{{ build_prefix }}; disks on {{ vm_storage }}"

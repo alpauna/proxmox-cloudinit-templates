@@ -1,0 +1,121 @@
+---
+- name: Wait for cloud-init's first boot to finish
+  ansible.builtin.command: cloud-init status --wait
+  register: _ci
+  changed_when: false
+  failed_when: _ci.rc not in [0, 2]     # 2 = finished with recoverable warnings
+
+- name: Gather facts
+  ansible.builtin.setup:
+
+- name: Make sure we are on the expected distro family
+  ansible.builtin.assert:
+    that: ansible_os_family == os_family_expected
+    quiet: true
+
+- name: Full upgrade (Debian/Ubuntu)
+  ansible.builtin.apt:
+    update_cache: true
+    upgrade: full
+    autoremove: true
+  when: ansible_os_family == 'Debian'
+
+- name: Full upgrade (RHEL/Rocky/Alma/Fedora)
+  ansible.builtin.dnf:
+    name: "*"
+    state: latest
+    update_cache: true
+  when: ansible_os_family == 'RedHat'
+
+- name: Install template packages
+  ansible.builtin.package:
+    name: "{{ guest_packages }}"
+    state: present
+
+- name: Start qemu-guest-agent (it is udev-activated on every clone)
+  ansible.builtin.systemd_service:
+    name: qemu-guest-agent
+    state: started
+
+- name: Enable weekly fstrim (thin Ceph disks stay thin)
+  ansible.builtin.systemd_service:
+    name: fstrim.timer
+    enabled: true
+
+- name: Generate locale {{ guest_locale }} (Debian family)
+  community.general.locale_gen:
+    name: "{{ guest_locale }}"
+  when: ansible_os_family == 'Debian'
+
+# Not localectl: under non-interactive sudo, polkit denies its D-Bus call
+# ("Failed to issue method call: Access denied"). Write the files directly.
+- name: Default locale (systemd, all distros)
+  ansible.builtin.copy:
+    dest: /etc/locale.conf
+    content: "LANG={{ guest_locale }}\n"
+    mode: "0644"
+    follow: true
+
+- name: Default locale (Debian family)
+  ansible.builtin.command: "update-locale LANG={{ guest_locale }}"
+  changed_when: true
+  when: ansible_os_family == 'Debian'
+
+- name: Timezone
+  community.general.timezone:
+    name: "{{ guest_timezone }}"
+
+- name: cloud-init settings for Proxmox
+  ansible.builtin.copy:
+    src: 99-pve-template.cfg
+    dest: /etc/cloud/cloud.cfg.d/99-pve-template.cfg
+    mode: "0644"
+
+- name: sshd -- keys only
+  ansible.builtin.copy:
+    src: 10-template-hardening.conf
+    dest: /etc/ssh/sshd_config.d/10-template-hardening.conf
+    mode: "0644"
+    validate: /usr/sbin/sshd -t -f %s
+
+- name: Lock passwords of root and the default user (keys only)
+  ansible.builtin.command: "passwd -l {{ item }}"
+  loop: [root, "{{ default_user }}"]
+  changed_when: true
+
+- name: journald drop-in directory
+  ansible.builtin.file:
+    path: /etc/systemd/journald.conf.d
+    state: directory
+    mode: "0755"
+
+- name: Cap journald size
+  ansible.builtin.template:
+    src: journald-size.conf.j2
+    dest: /etc/systemd/journald.conf.d/10-size.conf
+    mode: "0644"
+
+- name: Unattended security upgrades (Debian family)
+  ansible.builtin.copy:
+    dest: /etc/apt/apt.conf.d/20auto-upgrades
+    content: |
+      APT::Periodic::Update-Package-Lists "1";
+      APT::Periodic::Unattended-Upgrade "1";
+    mode: "0644"
+  when: guest_unattended_upgrades | bool and ansible_os_family == 'Debian'
+
+- name: Automatic security updates (RHEL family, needs dnf-automatic in guest_packages)
+  ansible.builtin.systemd_service:
+    name: dnf-automatic-install.timer
+    enabled: true
+  when: guest_unattended_upgrades | bool and ansible_os_family == 'RedHat'
+
+- name: Record the build in the image
+  ansible.builtin.copy:
+    dest: /etc/template-release
+    content: |
+      TEMPLATE_NAME={{ template_name }}
+      TEMPLATE_BUILD_DATE={{ now(utc=true).strftime('%Y-%m-%dT%H:%M:%SZ') }}
+      SOURCE_IMAGE={{ image_url }}
+      SOURCE_{{ image_sums_algo | upper }}={{ image_checksum }}
+    mode: "0644"

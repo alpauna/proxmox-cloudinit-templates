@@ -1,0 +1,62 @@
+---
+# =============================================================================
+# Site-wide settings. Secrets and site facts come from ../.env (exported by
+# scripts/lib.sh). Distro-specific settings live in profiles/<profile>.yml.
+# Override anything on the command line:  -e template_vmid=9132
+# =============================================================================
+
+# --- Proxmox API (token auth only -- no root password anywhere) --------------
+pve_host: "{{ lookup('env', 'PROXMOX_HOST') }}"
+pve_node: "{{ lookup('env', 'PROXMOX_NODE') | default('pve3', true) }}"
+# Secrets: taken from the encrypted vault (group_vars/all/vault.yml, see
+# docs/05-secrets-with-ansible-vault.md) when present, else from the environment.
+pve_token_id: "{{ vault_pve_token_id | default(lookup('env', 'PROXMOX_API_TOKEN_ID'), true) }}"
+pve_token_secret: "{{ vault_pve_token_secret | default(lookup('env', 'PROXMOX_API_TOKEN_SECRET'), true) }}"
+pve_api: "https://{{ pve_host }}:8006/api2/json"
+pve_validate_certs: false          # self-signed PVE cert; set true if you have a real one
+# no_log is not available on vars; never run with -vvv in shared logs (headers would print)
+pve_headers:
+  Authorization: "PVEAPIToken={{ pve_token_id }}={{ pve_token_secret }}"
+
+# --- Where things live in the cluster -----------------------------------------
+vm_storage: "{{ lookup('env', 'VM_STORAGE') | default('c-vm', true) }}"   # Ceph RBD (shared) -> clones work on every node
+image_storage: cephfs              # shared file storage that will hold the downloaded cloud image
+ensure_import_content: true        # add "import" to image_storage's content types if missing (additive)
+vm_bridge: "{{ lookup('env', 'VM_NETWORK_BRIDGE') | default('vmbr0', true) }}"
+
+# --- Temporary build VM network (static: no guest agent yet to report DHCP IP)
+build_ip: 192.168.1.240
+build_prefix: 23
+build_gateway: "{{ lookup('env', 'CLOUD_INIT_GATEWAY') | default('192.168.0.1', true) }}"
+build_nameserver: "{{ lookup('env', 'CLOUD_INIT_DNS_PRIMARY') | default('192.168.0.250', true) }}"
+build_searchdomain: "{{ lookup('env', 'CLOUD_INIT_DOMAIN') | default('ap.alshowto.com', true) }}"
+
+# --- SSH keys (see docs/01-prerequisites-and-ssh-keys.md) ---------------------
+# Layer 2: key Ansible uses to log into the build VM and, later, every clone.
+ansible_key_private: "~/.ssh/id_ed25519_pve_template"
+ansible_key_public: "~/.ssh/id_ed25519_pve_template.pub"
+# Layer 3: public keys baked into the template as cloud-init defaults. Every
+# clone accepts these unless you override "SSH public key" on the clone.
+template_ssh_pubkey_files:
+  - "~/.ssh/id_ed25519_pve_template.pub"   # automation
+  - "~/.ssh/id_ed25519_home01.pub"         # apauna@home01 (interactive)
+  - "~/.ssh/id-rsa.pub"                    # apauna@MSI (was the only key on 9130)
+
+# --- Hardware for the template ------------------------------------------------
+vm_cores: 2
+vm_memory: 2048
+vm_cpu: host            # 9130 used "host". Use x86-64-v2-AES if nodes have mixed CPUs and you live-migrate.
+vm_machine: q35
+vm_disk_size: 32G       # clones can grow, never shrink -> keep the template modest
+vm_ostype: l26
+
+# --- Guest configuration ------------------------------------------------------
+guest_timezone: Etc/UTC          # servers in UTC; change if you prefer local time
+guest_locale: en_US.UTF-8
+guest_journal_max: 200M
+guest_unattended_upgrades: true
+ciupgrade_on_clone: 0   # template is freshly upgraded; 1 = apt upgrade on every clone's first boot
+
+# --- Verification -------------------------------------------------------------
+verify_vmids: [9138, 9139]          # two throwaway linked clones, destroyed afterwards
+verify_keep: false

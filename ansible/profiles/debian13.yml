@@ -1,0 +1,38 @@
+---
+# Debian 13 "trixie" -- official generic cloud image (has cloud-init, no
+# qemu-guest-agent). Copy this file to start a new release/distro profile.
+profile_name: debian13
+os_family_expected: Debian
+image_url: https://cloud.debian.org/images/cloud/trixie/latest/debian-13-genericcloud-amd64.qcow2
+image_sums_url: https://cloud.debian.org/images/cloud/trixie/latest/SHA512SUMS
+image_sums_algo: sha512
+image_basename: debian-13-genericcloud-amd64.qcow2
+
+template_vmid: 9131
+template_name: debian13-cloud-v2
+template_tags: "template;debian13;cloudinit"
+default_user: debian                 # cloud-init default user of this image
+
+guest_packages:
+  - qemu-guest-agent        # lets Proxmox see IPs, freeze FS for backups, clean shutdown
+  - cloud-init
+  - cloud-guest-utils       # growpart: root grows to the clone's disk size
+  - sudo
+  - openssh-server
+  - ca-certificates
+  - curl
+  - wget
+  - gnupg
+  - vim
+  - less
+  - htop
+  - tmux
+  - jq
+  - rsync
+  - lsof
+  - bash-completion
+  - bind9-dnsutils
+  - python3                 # so Ansible can manage every clone
+  - locales
+  - unattended-upgrades
+  - apt-listchanges

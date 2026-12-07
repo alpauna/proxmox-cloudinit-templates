@@ -1,0 +1,88 @@
+---
+# Create the build VM from the imported image and boot it with a static IP and
+# ONLY the Ansible key. No password is ever set (keys only).
+- name: Create VM {{ template_vmid }} from {{ image_volid }}
+  ansible.builtin.uri:
+    url: "{{ pve_api }}/nodes/{{ pve_node }}/qemu"
+    method: POST
+    headers: "{{ pve_headers }}"
+    validate_certs: "{{ pve_validate_certs }}"
+    body_format: json
+    body:
+      vmid: "{{ template_vmid | int }}"
+      name: "{{ template_name }}-build"
+      ostype: "{{ vm_ostype }}"
+      machine: "{{ vm_machine }}"
+      cpu: "{{ vm_cpu }}"
+      cores: "{{ vm_cores | int }}"
+      numa: 1
+      memory: "{{ vm_memory | int }}"
+      scsihw: virtio-scsi-single
+      scsi0: "{{ vm_storage }}:0,import-from={{ image_volid }},discard=on,ssd=1,iothread=1"
+      ide2: "{{ vm_storage }}:cloudinit"
+      boot: "order=scsi0"
+      serial0: socket
+      vga: serial0
+      agent: "enabled=1,fstrim_cloned_disks=1"
+      net0: "virtio,bridge={{ vm_bridge }}"
+      ciuser: "{{ default_user }}"
+      sshkeys: "{{ lookup('file', ansible_key_public | expanduser) | trim | urlencode | replace('/', '%2F') }}"
+      ipconfig0: "ip={{ build_ip }}/{{ build_prefix }},gw={{ build_gateway }}"
+      nameserver: "{{ build_nameserver }}"
+      searchdomain: "{{ build_searchdomain }}"
+      ciupgrade: 0
+      tags: "building"
+      description: "BUILD IN PROGRESS by DebianCloudInit/ansible ({{ profile_name }})"
+  register: _create
+
+- name: Wait for VM creation (disk import)
+  ansible.builtin.include_tasks: pve_wait_task.yml
+  vars:
+    pve_upid: "{{ _create.json.data }}"
+
+- name: Grow the disk to {{ vm_disk_size }}
+  ansible.builtin.uri:
+    url: "{{ pve_api }}/nodes/{{ pve_node }}/qemu/{{ template_vmid }}/resize"
+    method: PUT
+    headers: "{{ pve_headers }}"
+    validate_certs: "{{ pve_validate_certs }}"
+    body_format: json
+    body: {disk: scsi0, size: "{{ vm_disk_size }}"}
+  register: _resize
+
+- name: Wait for resize
+  ansible.builtin.include_tasks: pve_wait_task.yml
+  vars:
+    pve_upid: "{{ _resize.json.data }}"
+  when: _resize.json.data is string and _resize.json.data.startswith('UPID')
+
+- name: Start the build VM
+  ansible.builtin.uri:
+    url: "{{ pve_api }}/nodes/{{ pve_node }}/qemu/{{ template_vmid }}/status/start"
+    method: POST
+    headers: "{{ pve_headers }}"
+    validate_certs: "{{ pve_validate_certs }}"
+  register: _start
+
+- name: Wait for start
+  ansible.builtin.include_tasks: pve_wait_task.yml
+  vars:
+    pve_upid: "{{ _start.json.data }}"
+
+- name: Wait for SSH on {{ build_ip }}
+  ansible.builtin.wait_for:
+    host: "{{ build_ip }}"
+    port: 22
+    timeout: 300
+    delay: 10
+
+- name: Register the build VM for the next play
+  ansible.builtin.add_host:
+    name: buildvm
+    groups: buildvm
+    ansible_host: "{{ build_ip }}"
+    ansible_user: "{{ default_user }}"
+    ansible_ssh_private_key_file: "{{ ansible_key_private | expanduser }}"
+    # throwaway host keys (they are deleted at seal time) -> do not pollute known_hosts
+    ansible_ssh_common_args: "-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o IdentitiesOnly=yes"
+    ansible_python_interpreter: /usr/bin/python3

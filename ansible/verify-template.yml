@@ -1,0 +1,93 @@
+---
+# Prove the template is sealed correctly: make two linked clones, boot them on
+# DHCP, and check each gets its OWN machine-id, SSH host key and IP, that the
+# guest agent answers, cloud-init finished, password SSH is off, and that the
+# Ansible key can log in. Clones are destroyed afterwards (-e verify_keep=true to keep).
+- name: Verify template
+  hosts: localhost
+  gather_facts: false
+  vars_files:
+    - "profiles/{{ profile | default('debian13') }}.yml"
+  tasks:
+    - name: Linked-clone the template
+      ansible.builtin.uri:
+        url: "{{ pve_api }}/nodes/{{ pve_node }}/qemu/{{ template_vmid }}/clone"
+        method: POST
+        headers: "{{ pve_headers }}"
+        validate_certs: "{{ pve_validate_certs }}"
+        body_format: json
+        body: {newid: "{{ item | int }}", name: "verify-{{ profile_name }}-{{ item }}", full: 0}
+      loop: "{{ verify_vmids }}"
+      register: _clones
+
+    - ansible.builtin.include_tasks: tasks/pve_wait_task.yml
+      vars: {pve_upid: "{{ item }}"}
+      # loop over the UPID strings only: looping over registered uri results
+      # would print each result (incl. the Authorization header) as the label
+      loop: "{{ _clones.results | map(attribute='json') | map(attribute='data') | list }}"
+
+    - name: Start clones
+      ansible.builtin.uri:
+        url: "{{ pve_api }}/nodes/{{ pve_node }}/qemu/{{ item }}/status/start"
+        method: POST
+        headers: "{{ pve_headers }}"
+        validate_certs: "{{ pve_validate_certs }}"
+      loop: "{{ verify_vmids }}"
+
+    - name: Wait for qemu-guest-agent to answer
+      ansible.builtin.uri:
+        url: "{{ pve_api }}/nodes/{{ pve_node }}/qemu/{{ item }}/agent/ping"
+        method: POST
+        headers: "{{ pve_headers }}"
+        validate_certs: "{{ pve_validate_certs }}"
+      register: _ping
+      until: _ping.status == 200
+      retries: 60
+      delay: 5
+      failed_when: false
+      loop: "{{ verify_vmids }}"
+
+    - ansible.builtin.include_tasks: verify_one.yml
+      loop: "{{ verify_vmids }}"
+      loop_control: {loop_var: vid}
+
+    - name: Results
+      ansible.builtin.debug:
+        var: verify
+
+    - name: Every clone is unique and healthy
+      ansible.builtin.assert:
+        that:
+          - verify | map(attribute='machine_id') | select | unique | length == verify_vmids | length
+          - verify | map(attribute='hostkey') | select | unique | length == verify_vmids | length
+          - verify | map(attribute='ip') | select | unique | length == verify_vmids | length
+          - verify | map(attribute='cloudinit') | select('search', 'done') | list | length == verify_vmids | length
+          - verify | map(attribute='pwauth') | select('equalto', 'passwordauthentication no') | list | length == verify_vmids | length
+          - verify | map(attribute='ssh_ok') | select | list | length == verify_vmids | length
+        success_msg: "PASS: unique machine-id, host key and IP; agent, cloud-init, key-only SSH all OK"
+
+  post_tasks:
+    - name: Destroy verification clones
+      when: not verify_keep | bool
+      block:
+        - ansible.builtin.uri:
+            url: "{{ pve_api }}/nodes/{{ pve_node }}/qemu/{{ item }}/status/stop"
+            method: POST
+            headers: "{{ pve_headers }}"
+            validate_certs: "{{ pve_validate_certs }}"
+          loop: "{{ verify_vmids }}"
+          register: _stop
+          failed_when: false
+        - ansible.builtin.include_tasks: tasks/pve_wait_task.yml
+          vars: {pve_upid: "{{ item }}"}
+          loop: "{{ _stop.results | selectattr('json', 'defined') | map(attribute='json') | map(attribute='data') | list }}"
+        - ansible.builtin.uri:
+            url: "{{ pve_api }}/nodes/{{ pve_node }}/qemu/{{ item }}?purge=1&destroy-unreferenced-disks=1"
+            method: DELETE
+            headers: "{{ pve_headers }}"
+            validate_certs: "{{ pve_validate_certs }}"
+          loop: "{{ verify_vmids }}"
+          register: _del
+        - ansible.builtin.include_tasks: tasks/pve_wait_task.yml
+          vars: {pve_upid: "{{ item }}"}
+          loop: "{{ _del.results | map(attribute='json') | map(attribute='data') | list }}"

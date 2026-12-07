@@ -1,0 +1,16 @@
+---
+# Ubuntu 24.04 "noble" -- example of porting to another Debian-family distro.
+# Ubuntu publishes SHA256SUMS (not SHA512) and names images *.img (qcow2 inside).
+profile_name: ubuntu2404
+os_family_expected: Debian
+image_url: https://cloud-images.ubuntu.com/noble/current/noble-server-cloudimg-amd64.img
+image_sums_url: https://cloud-images.ubuntu.com/noble/current/SHA256SUMS
+image_sums_algo: sha256
+image_basename: noble-server-cloudimg-amd64.img
+template_vmid: 9240
+template_name: ubuntu2404-cloud
+template_tags: "template;ubuntu2404;cloudinit"
+default_user: ubuntu
+guest_packages: [qemu-guest-agent, cloud-init, cloud-guest-utils, sudo, openssh-server,
+  ca-certificates, curl, wget, gnupg, vim, less, htop, tmux, jq, rsync, lsof,
+  bash-completion, bind9-dnsutils, python3, locales, unattended-upgrades]

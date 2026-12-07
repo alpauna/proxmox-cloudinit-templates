@@ -1,0 +1,49 @@
+---
+# Build VM has powered itself off after sealing. Swap build-time cloud-init
+# settings for template defaults and convert to a template.
+- name: Wait for the build VM to power off (seal script ends with poweroff)
+  ansible.builtin.uri:
+    url: "{{ pve_api }}/nodes/{{ pve_node }}/qemu/{{ template_vmid }}/status/current"
+    headers: "{{ pve_headers }}"
+    validate_certs: "{{ pve_validate_certs }}"
+  register: _st
+  until: _st.json.data.status == 'stopped'
+  retries: 60
+  delay: 5
+
+- name: Set template defaults (DHCP, default keys, NO password)
+  ansible.builtin.uri:
+    url: "{{ pve_api }}/nodes/{{ pve_node }}/qemu/{{ template_vmid }}/config"
+    method: PUT
+    headers: "{{ pve_headers }}"
+    validate_certs: "{{ pve_validate_certs }}"
+    body_format: json
+    body:
+      name: "{{ template_name }}"
+      ipconfig0: "ip=dhcp"
+      ciuser: "{{ default_user }}"
+      sshkeys: "{{ template_pubkeys | join('\n') | urlencode | replace('/', '%2F') }}"
+      ciupgrade: "{{ ciupgrade_on_clone | int }}"
+      tags: "{{ template_tags }}"
+      delete: "cipassword,nameserver,searchdomain"
+      description: |
+        {{ template_name }} -- built {{ now(utc=true).strftime('%Y-%m-%d %H:%M UTC') }} by DebianCloudInit/ansible
+        Source: {{ image_url }}
+        {{ image_sums_algo }}: {{ image_checksum }}
+        Installed: qemu-guest-agent, cloud-init, growpart; apt full-upgrade
+        Sealed: machine-id empty, SSH host keys removed, cloud-init cleaned, build user removed
+        Access: SSH keys only (no password, PasswordAuthentication no, root login off)
+
+- name: Convert to template
+  ansible.builtin.uri:
+    url: "{{ pve_api }}/nodes/{{ pve_node }}/qemu/{{ template_vmid }}/template"
+    method: POST
+    headers: "{{ pve_headers }}"
+    validate_certs: "{{ pve_validate_certs }}"
+  register: _tmpl
+
+- name: Wait for template conversion
+  ansible.builtin.include_tasks: pve_wait_task.yml
+  vars:
+    pve_upid: "{{ _tmpl.json.data }}"
+  when: _tmpl.json.data is string and _tmpl.json.data.startswith('UPID')

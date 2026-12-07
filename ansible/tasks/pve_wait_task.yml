@@ -1,0 +1,18 @@
+---
+# Wait for an asynchronous Proxmox task (UPID) to finish and fail if it did not
+# end with "OK".  Input: pve_upid
+- name: "Wait for Proxmox task {{ pve_upid | regex_replace('^UPID:([^:]+):.*?:([a-z]+):.*$', '\\1 \\2') }}"
+  ansible.builtin.uri:
+    url: "{{ pve_api }}/nodes/{{ pve_upid.split(':')[1] }}/tasks/{{ pve_upid | urlencode }}/status"
+    headers: "{{ pve_headers }}"
+    validate_certs: "{{ pve_validate_certs }}"
+  register: _task
+  until: _task.json.data.status == 'stopped'
+  retries: "{{ pve_task_retries | default(180) }}"
+  delay: 5
+
+- name: Assert the task succeeded
+  ansible.builtin.assert:
+    that: _task.json.data.exitstatus == 'OK'
+    fail_msg: "Proxmox task {{ pve_upid }} ended with: {{ _task.json.data.exitstatus }}"
+    quiet: true

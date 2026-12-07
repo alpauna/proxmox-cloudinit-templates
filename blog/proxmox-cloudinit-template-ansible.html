@@ -1,0 +1,397 @@
+<p>My Debian 13 cloud-init template on Proxmox worked, but only just. It had the guest agent ticked in Proxmox with no agent installed in the guest, a password baked into the cloud-init settings, a single old RSA key, and no record of where the image came from. Worst of all, I had no repeatable process: the next Debian release would mean doing it all by hand again.</p>
+
+<p>This post rebuilds it properly with <strong>Ansible</strong>, end to end, and makes the whole thing repeatable from shell scripts. The result is a template whose clones each boot with their own machine-id, SSH host keys and DHCP identity, report their IP through qemu-guest-agent, and accept <strong>SSH keys only</strong>. No passwords anywhere, because passwords get you in trouble. At the end there are worked examples for Ubuntu, Rocky/Alma, Fedora and openSUSE, plus a list of every failure I hit along the way and how I worked around it.</p>
+
+<p><strong>Get the code:</strong> everything in this post (playbooks, profiles, shell scripts, docs and the Windows PowerShell helpers) is on GitHub at <a href="https://github.com/alpauna/proxmox-cloudinit-templates">https://github.com/alpauna/proxmox-cloudinit-templates</a>.</p>
+<pre><code>git clone https://github.com/alpauna/proxmox-cloudinit-templates.git</code></pre>
+
+<h2>What we are building</h2>
+
+<p>The control node is my Linux workstation. It talks to Proxmox VE 9.3 only through the <strong>REST API with a token</strong>. No root SSH to the hypervisor and no <code>proxmoxer</code> library: just <code>ansible.builtin.uri</code> and <code>curl</code>. Disks live on Ceph RBD, so clones run on any node.</p>
+
+<pre><code>workstation (control node)
+ ├─ Layer 1 ─ Proxmox API token (in Ansible Vault) ─► Proxmox :8006   create / convert / clone
+ ├─ Layer 2 ─ ~/.ssh/id_ed25519_pve_template ────────► build VM       configure + seal
+ └─ Layer 3 ─ public keys baked into the template ───► every clone    people + automation</code></pre>
+
+<p>The playbook runs in three plays:</p>
+<ol>
+<li><strong>Proxmox (API):</strong> preflight checks, download the official cloud image to shared storage with checksum verification, create a build VM from it, boot it with a static IP and only the Ansible key.</li>
+<li><strong>Guest (SSH):</strong> upgrade, install qemu-guest-agent and friends, harden SSH to keys-only, configure cloud-init for Proxmox, then <em>seal</em> the VM and power it off.</li>
+<li><strong>Proxmox (API):</strong> switch cloud-init to template defaults (DHCP, default keys, no password) and convert to a template.</li>
+</ol>
+<p>A separate verification playbook then clones the template twice and proves the clones really are different machines.</p>
+
+<h2>Project layout</h2>
+<pre><code>DebianCloudInit/
+├── ansible/
+│   ├── ansible.cfg                  # vault_password_file -> ~/.config/ansible/...
+│   ├── build-template.yml           # the 3 plays
+│   ├── verify-template.yml          # 2 clones, assert uniqueness, destroy
+│   ├── profiles/                    # ONE file per distro/release
+│   │   ├── debian13.yml  debian12.yml  ubuntu2404.yml  rocky9.yml
+│   ├── group_vars/all/main.yml      # site settings
+│   ├── group_vars/all/vault.yml     # ENCRYPTED secrets
+│   ├── tasks/                       # pve_*.yml (API) and guest_*.yml (SSH)
+│   └── files/template-seal.sh       # what makes clones unique
+├── scripts/                         # 00..03 setup, build, verify, clone, abort
+├── scripts/manual/build-on-pve-host.sh   # no-Ansible fallback using qm
+└── docs/                            # this write-up, in pieces</code></pre>
+
+<h2>Step 1: control node prerequisites</h2>
+<pre><code>sudo apt install ansible curl openssh-client iputils-ping openssl
+ansible-galaxy collection install community.general
+scripts/00-prereqs.sh      # checks tools and that the API token works</code></pre>
+
+<h2>Step 2: SSH keys and tokens for every layer</h2>
+
+<p>The rule for this project is <strong>keys and tokens only, never passwords.</strong> Passwords get reused, leak into shell history and <code>ps</code> output, and can't be scoped or revoked one at a time. Each access layer gets its own credential.</p>
+
+<h3>Layer 1: Proxmox API token</h3>
+<p>On any Proxmox node:</p>
+<pre><code>pveum user token add root@pam ansible --privsep 0</code></pre>
+<p>Copy the <code>full-tokenid</code> and <code>value</code>; Proxmox shows the value once. For least privilege, create a dedicated <code>ansible@pve</code> user with a <code>TemplateBuilder</code> role instead (<code>scripts/02-proxmox-api-token.sh</code> prints the commands). The API can do everything this build needs, including running commands inside guests through the agent, so root SSH to the hypervisor is not required.</p>
+
+<p><em>Optional layer 1b:</em> if you want the pure-shell <code>qm</code> route, make a dedicated key, install it once, then turn off root password logins on the nodes:</p>
+<pre><code>ssh-keygen -t ed25519 -a 100 -f ~/.ssh/id_ed25519_pve_root
+ssh-copy-id -i ~/.ssh/id_ed25519_pve_root.pub root@&lt;pve-node&gt;
+echo 'PermitRootLogin prohibit-password' &gt; /etc/ssh/sshd_config.d/10-keys-only.conf
+systemctl reload ssh</code></pre>
+<p>In a cluster, <code>/root/.ssh/authorized_keys</code> is shared through <code>/etc/pve</code>, so one copy reaches every node.</p>
+
+<h3>Layer 2: a dedicated key for Ansible</h3>
+<pre><code>ssh-keygen -t ed25519 -a 100 -N '' \
+  -C "ansible-pve-template@$(hostname)-$(date +%F)" \
+  -f ~/.ssh/id_ed25519_pve_template</code></pre>
+<ul>
+<li><strong>ed25519:</strong> short, fast, the modern default. <code>-a 100</code> strengthens the private key file's KDF.</li>
+<li><strong>One key per purpose:</strong> revoking automation never touches your personal key.</li>
+<li><strong>No passphrase</strong>, so unattended runs work. Compensate by keeping it 0600 and never copying it off the workstation. If you prefer a passphrase, drop <code>-N ''</code> and <code>ssh-add</code> it before runs.</li>
+</ul>
+<p>The build VM receives <em>only</em> this key, and the seal step removes it again.</p>
+
+<h3>Layer 3: keys every clone accepts</h3>
+<pre><code>template_ssh_pubkey_files:
+  - "~/.ssh/id_ed25519_pve_template.pub"   # automation can manage every clone
+  - "~/.ssh/id_ed25519_home01.pub"         # me, interactive
+  - "~/.ssh/id-rsa.pub"                    # my older laptop key</code></pre>
+<p>These become the template's cloud-init "SSH public key" field. A clone inherits them unless you override the field on that clone.</p>
+
+<h2>Step 3: secrets in Ansible Vault</h2>
+
+<p>The API token should not sit in plaintext in <code>.env</code> or a playbook, where it ends up in backups, screen-shares and <code>git add .</code>. Ansible Vault encrypts variable files with AES-256, so the encrypted file can live in the repo and only the vault password unlocks it.</p>
+
+<pre><code>~/.config/ansible/pve-template.vault-pass   # 0600, OUTSIDE the project, 32 random bytes
+ansible/ansible.cfg                         # vault_password_file = that path
+ansible/group_vars/all/vault.yml            # $ANSIBLE_VAULT;1.1;AES256 ...
+ansible/group_vars/all/main.yml             # pve_token_secret: "{{ vault_pve_token_secret }}"</code></pre>
+
+<p>Creating it (this is what <code>scripts/03-vault-setup.sh</code> does):</p>
+<pre><code>umask 077
+mkdir -p ~/.config/ansible
+openssl rand -base64 32 &gt; ~/.config/ansible/pve-template.vault-pass
+chmod 600 ~/.config/ansible/pve-template.vault-pass
+
+cat &gt; /tmp/secrets.yml &lt;&lt;'EOF'
+vault_pve_token_id: "root@pam!ansible"
+vault_pve_token_secret: "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
+EOF
+ansible-vault encrypt --output ansible/group_vars/all/vault.yml /tmp/secrets.yml
+shred -u /tmp/secrets.yml</code></pre>
+
+<p>Conventions that keep this manageable:</p>
+<ul>
+<li><strong><code>group_vars/all/</code> as a directory:</strong> Ansible loads every file in it, so plain settings and encrypted secrets sit side by side.</li>
+<li><strong>The <code>vault_</code> prefix:</strong> secrets are defined only as <code>vault_*</code> inside the encrypted file and referenced from the plain one, so <code>grep</code> shows where a secret is used without decrypting anything.</li>
+<li><strong>The password file lives outside the repo.</strong> Back it up to your password manager. Prefer no file at all? Point <code>vault_password_file</code> at an executable that prints the password from <code>pass</code>, <code>secret-tool</code> or a password-manager CLI.</li>
+</ul>
+<pre><code>ansible-vault view  group_vars/all/vault.yml
+ansible-vault edit  group_vars/all/vault.yml
+ansible-vault rekey group_vars/all/vault.yml
+ansible-vault encrypt_string --name vault_x 's3cret'   # one value for any YAML file</code></pre>
+
+<p><strong>Vault protects secrets at rest, not in output.</strong> Once decrypted, Ansible will print a secret if a task displays it, and I leaked my token exactly this way (failure #8 below). Rules: never loop over registered results of tasks that carry credentials; use <code>no_log: true</code> on tasks whose arguments are secret; don't run <code>-vvv</code> when logs are shared; and rotate the token if output ever leaves your machine.</p>
+
+<h2>Step 4: the distro profile</h2>
+<p>Everything distro-specific is one small file. This is the Debian 13 profile:</p>
+<pre><code>profile_name: debian13
+os_family_expected: Debian
+image_url: https://cloud.debian.org/images/cloud/trixie/latest/debian-13-genericcloud-amd64.qcow2
+image_sums_url: https://cloud.debian.org/images/cloud/trixie/latest/SHA512SUMS
+image_sums_algo: sha512
+image_basename: debian-13-genericcloud-amd64.qcow2
+template_vmid: 9131
+template_name: debian13-cloud-v2
+template_tags: "template;debian13;cloudinit"
+default_user: debian
+guest_packages: [qemu-guest-agent, cloud-init, cloud-guest-utils, sudo, openssh-server,
+  ca-certificates, curl, wget, gnupg, vim, less, htop, tmux, jq, rsync, lsof,
+  bash-completion, bind9-dnsutils, python3, locales, unattended-upgrades, apt-listchanges]</code></pre>
+
+<h2>Step 5: Play 1, Proxmox prepares the build VM</h2>
+
+<p><strong>Preflight</strong> refuses to run if the target VMID already exists (nothing is ever deleted automatically) or if the temporary build IP answers a ping.</p>
+
+<p><strong>The image:</strong> the playbook fetches the distro's checksum list, picks out the line for the image, and asks Proxmox to download it with the <code>download-url</code> API, which verifies the checksum itself. The stored file is named after the first 12 characters of the checksum, so a monthly rebuild only downloads when upstream has actually changed.</p>
+<pre><code>- name: Download + verify the cloud image on the Proxmox node
+  ansible.builtin.uri:
+    url: "{{ pve_api }}/nodes/{{ pve_node }}/storage/{{ image_storage }}/download-url"
+    method: POST
+    headers: "{{ pve_headers }}"
+    body_format: json
+    body:
+      content: import
+      filename: "{{ image_file }}"
+      url: "{{ image_url }}"
+      checksum: "{{ image_checksum }}"
+      checksum-algorithm: "{{ image_sums_algo }}"</code></pre>
+
+<p><strong>The build VM</strong> is created straight from the imported image with <code>import-from</code>, so there's no separate <code>qm importdisk</code> step:</p>
+<pre><code>scsi0: "c-vm:0,import-from=cephfs:import/debian13-f5bb8e84eb2b.qcow2,discard=on,ssd=1,iothread=1"
+scsihw: virtio-scsi-single
+machine: q35
+agent: "enabled=1,fstrim_cloned_disks=1"
+serial0: socket
+vga: serial0
+ciuser: debian
+sshkeys: "&lt;ONLY the Ansible key, url-encoded&gt;"
+ipconfig0: "ip=192.168.1.240/23,gw=192.168.0.1"
+tags: building</code></pre>
+
+<p>Why a <strong>static IP</strong>? The stock cloud image has no qemu-guest-agent yet, so Proxmox can't tell us what DHCP handed out. A fixed, ping-checked address avoids that chicken-and-egg problem. Clones go back to DHCP.</p>
+
+<p>The disk is resized to 32G (clones can grow but never shrink), the VM is started, Ansible waits for port 22 and then registers the VM with <code>add_host</code> for the next play.</p>
+
+<h2>Step 6: Play 2, configure the guest</h2>
+<ul>
+<li><code>cloud-init status --wait</code>, so we never race first boot.</li>
+<li>Full upgrade, then install the package list, most importantly <strong>qemu-guest-agent</strong>. It lets Proxmox show IPs, freeze filesystems for consistent backups, and shut down cleanly.</li>
+<li><code>fstrim.timer</code> enabled, which together with <code>discard=on</code> keeps Ceph thin.</li>
+<li>Locale and timezone (UTC).</li>
+<li>A cloud-init drop-in for Proxmox:
+<pre><code># /etc/cloud/cloud.cfg.d/99-pve-template.cfg
+datasource_list: [ NoCloud, ConfigDrive, None ]   # don't probe EC2/GCE/Azure metadata
+ssh_deletekeys: true
+ssh_genkeytypes: [ ed25519, ecdsa, rsa ]
+ssh_pwauth: false
+disable_root: true</code></pre></li>
+<li>sshd locked to keys only. The file sorts <em>before</em> cloud-init's <code>50-cloud-init.conf</code>, and sshd keeps the first value it reads:
+<pre><code># /etc/ssh/sshd_config.d/10-template-hardening.conf
+PermitRootLogin no
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PubkeyAuthentication yes</code></pre></li>
+<li><code>passwd -l</code> on root and the default user, a 200M journald cap, unattended security upgrades, and <code>/etc/template-release</code> recording the source image and checksum.</li>
+</ul>
+
+<h2>Step 7: seal, the part that protects your other VMs</h2>
+
+<p>This is why the project exists. If you template a VM that has booted and don't clean it, every clone shares its identity. The worst offender is <code>/etc/machine-id</code>: systemd-networkd derives the <strong>DHCP client identifier (DUID)</strong> from it, so clones request the <em>same</em> lease and fight over one IP. journald, dbus and monitoring agents treat them as one host too.</p>
+
+<table>
+<thead><tr><th>Item</th><th>If cloned as-is</th><th>Seal action</th></tr></thead>
+<tbody>
+<tr><td><code>/etc/machine-id</code></td><td>same DHCP DUID, IP fights, one "host" in logs</td><td><code>truncate -s 0</code>: systemd generates a new ID on first boot</td></tr>
+<tr><td><code>/var/lib/dbus/machine-id</code></td><td>stale copy</td><td>symlink to <code>/etc/machine-id</code></td></tr>
+<tr><td>SSH host keys</td><td>identical host identity; MITM, <code>known_hosts</code> warnings</td><td><code>rm /etc/ssh/ssh_host_*</code>; cloud-init regenerates</td></tr>
+<tr><td>cloud-init state</td><td>clone thinks first boot already ran and <strong>ignores</strong> your user, keys and IP</td><td><code>cloud-init clean --logs --seed --configs all</code></td></tr>
+<tr><td>build network config</td><td>static build IP comes back</td><td>removed</td></tr>
+<tr><td>random-seed, credential.secret, DHCP leases</td><td>shared entropy and secrets, stale leases</td><td>deleted</td></tr>
+<tr><td>build user + its key + sudoers drop-in</td><td>leftover access</td><td><code>userdel -r</code>; cloud-init recreates the user per clone</td></tr>
+<tr><td>logs, apt cache, tmp</td><td>bloat, leaks build details</td><td>truncated / removed</td></tr>
+<tr><td>free blocks</td><td>Ceph keeps them allocated</td><td><code>fstrim -av</code></td></tr>
+</tbody></table>
+
+<p><strong>Why an empty machine-id instead of "uninitialized"?</strong> <code>cloud-init clean --machine-id</code> writes <code>uninitialized</code>, which makes systemd treat the boot as a "first boot" and run <code>systemctl preset-all</code>. That can re-enable or disable services behind your back. An empty file only triggers ID generation.</p>
+
+<p><strong>Why detached?</strong> The seal deletes the very user Ansible is logged in as, then powers off. So Ansible copies the script and fires it as a transient root unit, then the control node watches the Proxmox API for <code>stopped</code>:</p>
+<pre><code>systemd-run --no-block --unit=template-seal --collect /usr/local/sbin/template-seal.sh debian</code></pre>
+
+<p>The core of <code>template-seal.sh</code>:</p>
+<pre><code>cloud-init clean --logs --seed --configs all
+truncate -s 0 /etc/machine-id
+rm -f /var/lib/dbus/machine-id &amp;&amp; ln -s /etc/machine-id /var/lib/dbus/machine-id
+rm -f /etc/ssh/ssh_host_*
+rm -f /var/lib/systemd/random-seed /var/lib/systemd/credential.secret
+rm -rf /var/lib/dhcp/* /var/lib/systemd/network/*
+pkill -KILL -u "$BUILD_USER"; userdel -r "$BUILD_USER"
+rm -f /etc/sudoers.d/90-cloud-init-users
+journalctl --rotate; journalctl --vacuum-time=1s
+find /var/log -type f -exec truncate -s 0 {} +
+rm -f "$0"; sync; fstrim -av; systemctl poweroff</code></pre>
+
+<p>Proxmox already makes the MAC address, SMBIOS UUID and <code>vmgenid</code> unique on clone, so those need nothing from us.</p>
+
+<h2>Step 8: Play 3, finalize the template</h2>
+<pre><code>ipconfig0: ip=dhcp
+ciuser: debian
+sshkeys: "&lt;the layer-3 keys, url-encoded&gt;"
+ciupgrade: 0                 # template is fresh; skip apt upgrade on every clone's boot
+delete: cipassword,nameserver,searchdomain
+description: source URL + sha512 + build date
+POST /nodes/pve3/qemu/9131/template</code></pre>
+
+<h2>Step 9: prove it with two clones</h2>
+<p><code>verify-template.yml</code> makes two linked clones and boots them on DHCP. It reads <code>/etc/machine-id</code>, the host key fingerprint, <code>sshd -T</code> and <code>cloud-init status</code> <em>through the guest agent API</em> (no SSH needed), reads each IP the agent reports, then SSHes in with the Ansible key and runs <code>sudo -n true</code>. Everything must be distinct and healthy, and then the clones are destroyed. The first real run:</p>
+<pre><code>9138  ip 192.168.1.42  machine-id 02f8ee1a…  hostkey SHA256:swBnPqu8…  pwauth no  ssh ok
+9139  ip 192.168.1.41  machine-id d0d91a5a…  hostkey SHA256:u2qrEsYA…  pwauth no  ssh ok
+PASS: unique machine-id, host key and IP; agent, cloud-init, key-only SSH all OK</code></pre>
+
+<h2>The whole process as shell scripts</h2>
+<p>Every step has a script, so recreating this months from now is a copy-paste job. Clone <a href="https://github.com/alpauna/proxmox-cloudinit-templates">the repository</a>, then:</p>
+<pre><code>cp .env.example .env                    # PROXMOX_HOST, PROXMOX_NODE, VM_STORAGE ...
+scripts/02-proxmox-api-token.sh         # prints the pveum commands
+scripts/00-prereqs.sh                   # tools + API check
+scripts/01-ssh-keys.sh                  # Ansible key; lists keys baked into the template
+scripts/03-vault-setup.sh               # vault password file + encrypted secrets
+scripts/build-template.sh debian13      # ~5 minutes
+scripts/verify-template.sh debian13     # ~2 minutes, must print PASS
+scripts/clone-vm.sh 9131 120 web01 192.168.0.120/23,gw=192.168.0.1 40G
+
+# if a build fails part-way:
+scripts/abort-build.sh 9131             # only deletes a VM still tagged "building"</code></pre>
+<p>There's also <code>scripts/manual/build-on-pve-host.sh</code>, the same flow as plain <code>qm</code> commands for a Proxmox node with no Ansible at all.</p>
+
+<h2>Failures I hit, and the workarounds</h2>
+<p>Nothing works first time. These are all real: 1–11 from building the template on Proxmox VE 9.3.1, 12–16 from publishing this very post with wp-cli over SSH, and 17–19 from the PowerShell helpers at the end. All are fixed in the code.</p>
+<table>
+<thead><tr><th>#</th><th>Symptom</th><th>Cause</th><th>Workaround</th></tr></thead>
+<tbody>
+<tr><td>1</td><td><code>Identity file ~/.ssh/id_rsa not accessible</code>, then <code>Too many authentication failures</code></td><td>Config pointed at a key that didn't exist, so ssh offered every agent key until the server hung up</td><td>Don't depend on root SSH: use the API token. When you do SSH, name one key with <code>-o IdentitiesOnly=yes</code></td></tr>
+<tr><td>2</td><td>Can't find the build VM's DHCP address</td><td>Stock cloud image has no qemu-guest-agent</td><td>Static build IP through cloud-init, ping-checked first</td></tr>
+<tr><td>3</td><td>(Caught in preflight) shared storage can't hold the downloaded disk image</td><td>PVE downloads disk images only to storages with the <code>import</code> content type</td><td>Playbook adds <code>import</code> to the storage once (additive)</td></tr>
+<tr><td>4</td><td><code>400 Parameter verification failed … sshkeys: invalid urlencoded string</code></td><td>PVE wants sshkeys <em>fully</em> URL-encoded; Jinja's <code>urlencode</code> leaves <code>/</code> alone and base64 keys contain <code>/</code></td><td><code>| urlencode | replace('/', '%2F')</code></td></tr>
+<tr><td>5</td><td><code>Destination directory /etc/systemd/journald.conf.d does not exist</code></td><td>Debian doesn't ship that drop-in directory</td><td>Create it first</td></tr>
+<tr><td>6</td><td><code>localectl</code>: <code>Failed to issue method call: Access denied</code></td><td>polkit denies the D-Bus call under non-interactive sudo</td><td>Write <code>/etc/locale.conf</code> and run <code>update-locale</code></td></tr>
+<tr><td>7</td><td>No checksum found for Rocky/Alma/Fedora images</td><td>They publish BSD format <code>SHA256 (file) = hash</code>; Debian/Ubuntu use GNU <code>hash  file</code></td><td>Parser accepts both and asserts it found a hex digest</td></tr>
+<tr><td>8</td><td><strong>API token secret printed</strong> to the terminal and the run log</td><td>Looping over registered <code>uri</code> results: Ansible prints each item as the loop label, including request headers</td><td>Loop over extracted task IDs only; scrub logs; rotate if output ever left the machine</td></tr>
+<tr><td>9</td><td>Verification clones still listed after "destroy"</td><td><code>DELETE</code> is asynchronous and returns a task</td><td>Wait for the task like every other one</td></tr>
+<tr><td>10</td><td>Re-run stops: "VMID already exists"</td><td>Playbook never deletes anything by design</td><td><code>abort-build.sh</code>, which refuses unless the VM is still tagged <code>building</code></td></tr>
+<tr><td>11</td><td>Publishing this post: <code>Permission denied (publickey)</code>, <code>agent refused operation</code></td><td>Stale key path in the site's config; my personal key in ssh-agent was locked</td><td>A dedicated <code>id_ed25519_wp_publish</code> key, installed once with <code>ssh-copy-id</code>, used with <code>IdentitiesOnly=yes</code>. One key per job, again</td></tr>
+<tr><td>12</td><td>Publish script ran, exit 0, printed nothing</td><td><code>docker run -i</code> inside a script fed over ssh stdin <em>swallowed the rest of the script</em></td><td>send the script as a file; run containers with <code>&lt;/dev/null</code></td></tr>
+<tr><td>13</td><td>Multi-word post title arrived as one word</td><td>ssh joins its arguments into one shell string, so the remote side word-splits them</td><td>quote each argument with <code>printf '%q '</code></td></tr>
+<tr><td>14</td><td>Intermittent <code>exec: post: not found</code></td><td>the <code>wordpress:cli</code> entrypoint guesses whether the first argument is a wp subcommand, and sometimes guesses wrong</td><td>always call <code>wordpress:cli wp …</code> explicitly</td></tr>
+<tr><td>15</td><td>A rerun created a <strong>second</strong> draft</td><td>looking the post up by slug misses drafts</td><td>tag the post with a marker meta key and look it up by that; the duplicate draft was trashed</td></tr>
+<tr><td>16</td><td><code>Invalid value specified for 'by'</code> setting categories</td><td><code>wp post term set</code> matches categories by slug or ID, not name</td><td>use category slugs (<code>proxmox,linux,howto</code>)</td></tr>
+<tr><td>17</td><td><code>The property 'err-data' cannot be found on this object</code></td><td>the guest agent leaves empty fields out entirely, and <code>Set-StrictMode</code> turns reading a missing property into an error</td><td>read optional fields through <code>$obj.PSObject.Properties['name']</code></td></tr>
+<tr><td>18</td><td>(Caught before release) <code>$IsWindows</code> on Windows PowerShell 5.1</td><td>that variable only exists in PowerShell 6+; under StrictMode an undefined variable throws</td><td>check <code>$PSVersionTable.PSEdition -eq 'Desktop'</code> first</td></tr>
+<tr><td>19</td><td><code>There are currently no extension vaults registered</code> warning</td><td>SecretManagement was installed but no vault registered</td><td>only use it when <code>Get-SecretVault</code> returns a vault; <code>Install-Prerequisites.ps1</code> registers one</td></tr>
+</tbody></table>
+
+<p>Debugging tips: <code>qm terminal &lt;vmid&gt;</code> for the serial console; <code>qm cloudinit dump &lt;vmid&gt; user</code> to see what Proxmox hands cloud-init; <code>cloud-init status --long</code> and <code>/var/log/cloud-init.log</code> in the guest; <code>/var/log/template-seal.log</code> survives in every clone. And if two VMs ever get the same IP, compare <code>cat /etc/machine-id</code> first.</p>
+
+<h2>Recreating this for the next Debian release</h2>
+<ol>
+<li>Find the image: <code>cloud.debian.org/images/cloud/&lt;codename&gt;/latest/</code>, the <code>genericcloud-amd64.qcow2</code> file and its <code>SHA512SUMS</code>.</li>
+<li><code>cp ansible/profiles/debian13.yml ansible/profiles/debian14.yml</code> and change <code>profile_name</code>, the three image fields, <code>template_vmid</code>, <code>template_name</code> and <code>template_tags</code>.</li>
+<li>Check that the package names still exist (<code>apt-cache policy &lt;pkg&gt;</code> on a test VM).</li>
+<li><code>scripts/build-template.sh debian14</code>. On failure: <code>scripts/abort-build.sh &lt;vmid&gt;</code>, fix, re-run.</li>
+<li><code>scripts/verify-template.sh debian14</code> must print <code>PASS</code>.</li>
+<li>Smoke-test a real workload on a full clone, then retire the old template. Proxmox refuses to remove a template that still has linked clones.</li>
+</ol>
+<p>For a monthly refresh of the <em>same</em> release, just build to a new VMID: <code>scripts/build-template.sh debian13 -e template_vmid=9132 -e template_name=debian13-cloud-v3</code>.</p>
+
+<h2>Examples for other Linux distributions</h2>
+<p>The Proxmox side and the seal script are distro-neutral. The guest tasks handle the Debian family (<code>apt</code>) and the RHEL family (<code>dnf</code>), and the seal script cleans apt, dnf and zypper caches plus netplan and NetworkManager cloud-init network files. Use the "generic cloud" or "NoCloud" images, not the AWS/Azure/GCE flavours.</p>
+
+<h3>Ubuntu 24.04 LTS</h3>
+<pre><code># ansible/profiles/ubuntu2404.yml
+profile_name: ubuntu2404
+os_family_expected: Debian
+image_url: https://cloud-images.ubuntu.com/noble/current/noble-server-cloudimg-amd64.img
+image_sums_url: https://cloud-images.ubuntu.com/noble/current/SHA256SUMS
+image_sums_algo: sha256
+image_basename: noble-server-cloudimg-amd64.img   # qcow2 inside, despite .img
+template_vmid: 9240
+template_name: ubuntu2404-cloud
+template_tags: "template;ubuntu2404;cloudinit"
+default_user: ubuntu
+guest_packages: [qemu-guest-agent, cloud-init, cloud-guest-utils, sudo, openssh-server,
+  ca-certificates, curl, jq, python3, locales, unattended-upgrades]</code></pre>
+<p>Ubuntu uses netplan; the seal removes <code>/etc/netplan/50-cloud-init.yaml</code>. The file is stored on Proxmox as <code>.qcow2</code> regardless of the upstream name.</p>
+
+<h3>Debian 12 (bookworm)</h3>
+<p>Identical to Debian 13 with <code>bookworm</code> in the URLs and <code>debian-12-genericcloud-amd64.qcow2</code> as the basename.</p>
+
+<h3>Rocky Linux 9 / AlmaLinux 9</h3>
+<pre><code># ansible/profiles/rocky9.yml
+profile_name: rocky9
+os_family_expected: RedHat
+image_url: https://dl.rockylinux.org/pub/rocky/9/images/x86_64/Rocky-9-GenericCloud-Base.latest.x86_64.qcow2
+image_sums_url: https://dl.rockylinux.org/pub/rocky/9/images/x86_64/Rocky-9-GenericCloud-Base.latest.x86_64.qcow2.CHECKSUM
+image_sums_algo: sha256
+image_basename: Rocky-9-GenericCloud-Base.latest.x86_64.qcow2
+template_vmid: 9300
+template_name: rocky9-cloud
+default_user: rocky
+vm_cpu: x86-64-v2-AES          # RHEL 9 needs at least x86-64-v2
+guest_packages: [qemu-guest-agent, cloud-init, cloud-utils-growpart, sudo, openssh-server,
+  ca-certificates, curl, jq, python3, glibc-langpack-en, bind-utils, dnf-automatic]</code></pre>
+<p>For AlmaLinux 9, use <code>https://repo.almalinux.org/almalinux/9/cloud/x86_64/images/AlmaLinux-9-GenericCloud-latest.x86_64.qcow2</code>, its <code>CHECKSUM</code> file in the same folder, and <code>default_user: almalinux</code>. RHEL-family differences the tasks already handle: <code>dnf</code> upgrade, <code>dnf-automatic-install.timer</code> instead of unattended-upgrades, and NetworkManager connection files instead of netplan. SELinux stays enforcing; cloud-init and the guest agent already have policy for it.</p>
+
+<h3>Fedora Cloud</h3>
+<p>Same as Rocky with <code>os_family_expected: RedHat</code> and <code>default_user: fedora</code>. Images live at <code>download.fedoraproject.org/pub/fedora/linux/releases/&lt;N&gt;/Cloud/x86_64/images/</code> (<code>Fedora-Cloud-Base-Generic-*.qcow2</code>) with a BSD-format <code>*-CHECKSUM</code> file; the parser handles it. Pin the exact filename, since Fedora has no "latest" alias.</p>
+
+<h3>openSUSE Leap</h3>
+<p>Use the <code>*-NoCloud.qcow2</code> appliance from <code>download.opensuse.org/distribution/leap/&lt;version&gt;/appliances/</code> with its <code>.sha256</code> file, and <code>default_user: opensuse</code>. <code>ansible_os_family</code> reports <code>Suse</code>, so add <code>when: ansible_os_family == 'Suse'</code> blocks using <code>community.general.zypper</code> for upgrade and packages (<code>growpart</code> instead of <code>cloud-guest-utils</code>). The seal script already runs <code>zypper clean --all</code>.</p>
+
+<h3>Porting checklist for any distro</h3>
+<table>
+<thead><tr><th>Purpose</th><th>Debian / Ubuntu</th><th>RHEL / Rocky / Alma / Fedora</th><th>openSUSE</th></tr></thead>
+<tbody>
+<tr><td>Guest agent</td><td>qemu-guest-agent</td><td>qemu-guest-agent</td><td>qemu-guest-agent</td></tr>
+<tr><td>Root partition grow</td><td>cloud-guest-utils</td><td>cloud-utils-growpart</td><td>growpart</td></tr>
+<tr><td>DNS tools</td><td>bind9-dnsutils</td><td>bind-utils</td><td>bind-utils</td></tr>
+<tr><td>Locale</td><td>locales</td><td>glibc-langpack-en</td><td>glibc-locale</td></tr>
+<tr><td>Auto updates</td><td>unattended-upgrades</td><td>dnf-automatic</td><td>zypper + timer</td></tr>
+<tr><td>Default user</td><td>debian / ubuntu</td><td>rocky / almalinux / fedora</td><td>opensuse</td></tr>
+<tr><td>Checksum format</td><td>GNU</td><td>BSD</td><td>GNU</td></tr>
+</tbody></table>
+<p>Whatever the distro, the acceptance test doesn't change: <strong>two clones, different machine-id, different host key, different IP, agent answering, keys-only SSH.</strong> If <code>verify-template.sh</code> prints PASS, the template is safe to use on a shared network.</p>
+
+<h2>Bonus: safe Proxmox access from Windows with PowerShell</h2>
+<p>The scripts are in the <a href="https://github.com/alpauna/proxmox-cloudinit-templates/tree/main/windows"><code>windows/</code> folder</a> of the repository, with the full guide in <a href="https://github.com/alpauna/proxmox-cloudinit-templates/blob/main/docs/07-windows-powershell-access.md">docs/07</a>.</p>
+<p>I run Linux, but plenty of people manage Proxmox from a Windows PC. The same rules apply there: <strong>keys and tokens, never passwords, and TLS always verified</strong>. Windows 10/11 already has everything needed: OpenSSH, ssh-agent, DPAPI and PowerShell. The project's <code>windows/</code> folder has scripts that set it up properly, plus a small <code>PveAccess</code> module that works in Windows PowerShell 5.1 and PowerShell 7.</p>
+
+<table>
+<thead><tr><th>Script</th><th>What it does</th></tr></thead>
+<tbody>
+<tr><td><code>Install-Prerequisites.ps1</code></td><td>Installs whatever is missing: OpenSSH Client, the ssh-agent service (Automatic), SecretManagement + SecretStore, a password-protected <code>PveAccess</code> vault, and the module itself. It asks for admin (UAC) only for the OpenSSH/agent part.</td></tr>
+<tr><td><code>New-PveSshKey.ps1</code></td><td>ed25519 key <em>with a passphrase</em>, file ACL locked to you, added to ssh-agent, host fingerprint check, installed on the node (Windows has no <code>ssh-copy-id</code>), and a <code>~/.ssh/config</code> alias with <code>IdentitiesOnly yes</code>.</td></tr>
+<tr><td><code>Install-PveRootCa.ps1</code></td><td>Fetches the cluster CA over the verified SSH connection and trusts it for your user only. Edge and Chrome stop warning on port 8006 too.</td></tr>
+<tr><td><code>New-PveApiToken.ps1</code></td><td>Creates a least-privilege user, role and ACL, plus an <em>expiring</em> token, and puts the secret straight into the vault. It never appears on screen.</td></tr>
+<tr><td><code>Initialize-PveAccess.ps1</code></td><td>Uses CA validation, or shows the certificate fingerprint for you to confirm and then pins it.</td></tr>
+</tbody></table>
+
+<pre><code>Set-ExecutionPolicy -Scope Process RemoteSigned
+cd .\windows
+.\Install-Prerequisites.ps1                          # installs anything missing
+.\New-PveSshKey.ps1 -Server 192.168.7.13 -Alias pve  # key + host-key check + install
+.\Install-PveRootCa.ps1 -SshAlias pve                # trust the cluster CA
+.\New-PveApiToken.ps1 -SshAlias pve                  # winops@pve!&lt;pc&gt; token -&gt; vault
+.\Initialize-PveAccess.ps1 -Server 192.168.7.13 -Node pve3 -TokenId "winops@pve!$($env:COMPUTERNAME.ToLower())"
+
+Import-Module PveAccess
+Get-PveVm -Template
+New-PveVmFromTemplate -TemplateId 9131 -NewId 120 -Name web01 -DiskSize 40G -Start
+ssh -i ~/.ssh/id_ed25519_pve debian@&lt;ip&gt;</code></pre>
+
+<h3>The choices that make it safe</h3>
+<ul>
+<li><strong>SSH keys:</strong> Windows' own OpenSSH (no PuTTY or <code>.ppk</code> needed). A person's key gets a passphrase, and ssh-agent means you type it once per login. Windows OpenSSH refuses a private key that others can read, so the script tightens the ACL with <code>icacls</code>.</li>
+<li><strong>Host keys:</strong> compare the fingerprint ssh shows with <code>ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub</code> in the web UI's node shell before typing "yes". For new clones, <code>Invoke-PveGuestCommand</code> can read the fresh host key through the guest agent before your first login.</li>
+<li><strong>Root password:</strong> typed once to install the key, then turned off with <code>PermitRootLogin prohibit-password</code>.</li>
+<li><strong>API token, least privilege:</strong> role <code>PveAccessOperator</code> can list, clone, configure, start and stop VMs and read agent IPs. Running commands inside guests is opt-in (<code>-AllowGuestExec</code>). The user <code>winops@pve</code> has <em>no password</em>, and the token expires after 365 days. Narrow its reach with <code>-Path /pool/lab</code>, revoke one PC with <code>pveum user token remove winops@pve &lt;pc&gt;</code>, and re-run the script to rotate.</li>
+<li><strong>Secret storage:</strong> the SecretStore vault (your password, locks after 15 minutes idle), or DPAPI as a fallback, which only your Windows account on that PC can decrypt. Never plaintext in a script or profile.</li>
+<li><strong>TLS:</strong> either trust the cluster CA or pin the certificate's SHA-256 fingerprint. The pin check is a small C# validator, so it works in 5.1 and 7. There is deliberately no <code>-SkipCertificateCheck</code>: turning off validation removes the one thing proving you're talking to <em>your</em> Proxmox.</li>
+<li><strong>Network:</strong> keep 8006 and node SSH on a management VLAN, use a VPN such as WireGuard from outside, never port-forward them, and turn on TOTP/WebAuthn 2FA for the web UI.</li>
+</ul>
+
+<p>A quick taste of the module:</p>
+<pre><code>Import-Module PveAccess
+Get-PveVm | Format-Table
+Get-PveVmIp -VmId 120
+Invoke-PveApi GET 'nodes/pve3/qemu/120/config'
+Invoke-PveApi POST 'nodes/pve3/qemu/120/status/shutdown' | Wait-PveTask</code></pre>
+
+<p><em>Test status, honestly:</em> the module was run against Proxmox VE 9.3 from PowerShell 7.6: token from the vault, pinned TLS, listing, cloning, starting, agent IP, guest command and delete. A wrong pin and an untrusted CA were both correctly refused. The Windows-only pieces (UAC elevation, the ssh-agent service, <code>icacls</code>, DPAPI, the certificate store, Windows PowerShell 5.1) haven't been run on a Windows box yet. If you try them, let me know how it goes in the comments.</p>

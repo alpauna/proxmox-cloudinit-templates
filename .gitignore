@@ -1,0 +1,7 @@
+.env
+*.retry
+.ansible/
+__pycache__/
+logs/
+# encrypted, but holds a real root token: never publish, even encrypted
+ansible/group_vars/all/vault.yml

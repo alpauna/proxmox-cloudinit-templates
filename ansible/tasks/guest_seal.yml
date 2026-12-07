@@ -1,0 +1,14 @@
+---
+- name: Install the seal script
+  ansible.builtin.copy:
+    src: template-seal.sh
+    dest: /usr/local/sbin/template-seal.sh
+    mode: "0700"
+
+# Detached via systemd-run: the script deletes the very user we are logged in
+# as, then powers off -- so we fire it and let the control node watch Proxmox.
+- name: Seal and power off (detached)
+  ansible.builtin.command: >-
+    systemd-run --no-block --unit=template-seal --collect
+    /usr/local/sbin/template-seal.sh {{ default_user }}
+  changed_when: true
